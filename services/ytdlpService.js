@@ -4,13 +4,17 @@ const util = require('util');
 const execPromise = util.promisify(exec);
 
 // ─── PROXY TƏNZİMLƏMƏLƏRİ ───────────────────────────────────────────────────
-// BURA ÖZ PROXY URL MƏLUMATLARINIZI YAZIN
 // Nümunə: "http://istifadəçi:şifrə@proxy.server:port"
-const PROXY_URL = process.env.PROXY_URL || ""; 
+const PROXY_URL = process.env.PROXY_URL || "";
 const PROXY_ARG = PROXY_URL ? `--proxy "${PROXY_URL}"` : "";
 
-const EXEC_TIMEOUT = 20000;
+const EXEC_TIMEOUT = 35000;
 const DOWNLOAD_TIMEOUT = 200000;
+
+// ─── YouTube cookie helper ───────────────────────────────────────────────────
+function getYouTubeCookieArg() {
+  return global.getYoutubeCookieArg ? global.getYoutubeCookieArg() : '';
+}
 
 // ─── Cross-platform fayl ölçüsü yoxlaması ────────────────────────────────────
 async function getFileSize(filePath) {
@@ -29,6 +33,11 @@ async function removeFile(filePath) {
   } catch {
     // mövcud deyilsə ignore et
   }
+}
+
+// ─── Xəta səbəbini kəsmədən çıxarmaq ─────────────────────────────────────────
+function formatErr(err, maxLen = 300) {
+  return (err?.stderr || err?.message || '').replace(/\s+/g, ' ').trim().substring(0, maxLen);
 }
 
 class YtDlpService {
@@ -95,105 +104,26 @@ class YtDlpService {
   // ─── YouTube Info ──────────────────────────────────────────────────────────
 
   async getYouTubeInfo(url) {
-    const inv = await this.tryInvidious(url);
-    if (inv) return inv;
+    const ytCookieArg = getYouTubeCookieArg();
+    if (ytCookieArg) {
+      console.log('🍪 YouTube cookie istifadə olunur');
+    } else {
+      console.log('⚠️ YouTube cookie YOXDUR');
+    }
 
+    let lastErr = null;
     for (const strategy of this.youtubeStrategies) {
       try {
         console.log(`📡 YouTube strategiya: ${strategy.name}`);
-        const data = await this.extractWithArgs(url, strategy.args);
+        const args = `${ytCookieArg} ${strategy.args}`.trim();
+        const data = await this.extractWithArgs(url, args);
         if (data?.formats) return this.processYouTubeData(data);
       } catch (err) {
-        console.log(`⚠️ ${strategy.name} uğursuz: ${err.message.substring(0, 100)}`);
+        lastErr = err;
+        console.log(`⚠️ ${strategy.name} uğursuz: ${formatErr(err)}`);
       }
     }
-    throw new Error('YouTube: bütün metodlar uğursuz');
-  }
-
-  async tryInvidious(url) {
-    const videoId = this.extractYouTubeId(url);
-    if (!videoId) return null;
-
-    const instances = [
-      'https://invidious.privacyredirect.com',
-      'https://inv.nadeko.net',
-      'https://invidious.nerdvpn.de',
-      'https://invidious.io.lol',
-    ];
-
-    for (const instance of instances) {
-      try {
-        console.log(`📡 Invidious: ${instance}`);
-        const controller = new AbortController();
-        const tid = setTimeout(() => controller.abort(), 8000);
-        const res = await fetch(`${instance}/api/v1/videos/${videoId}`, { signal: controller.signal });
-        clearTimeout(tid);
-        if (res.ok) {
-          const data = await res.json();
-          return this.processInvidiousData(data);
-        }
-      } catch (err) {
-        console.log(`⚠️ Invidious ${instance}: ${err.message}`);
-      }
-    }
-    return null;
-  }
-
-  extractYouTubeId(url) {
-    const patterns = [
-      /(?:youtube\.com\/watch\?v=|youtu\.be\/)([^&\n?#]+)/,
-      /youtube\.com\/shorts\/([^&\n?#]+)/,
-    ];
-    for (const p of patterns) {
-      const m = url.match(p);
-      if (m) return m[1];
-    }
-    return null;
-  }
-
-  processInvidiousData(data) {
-    const qualities = [];
-
-    if (data.formatStreams) {
-      for (const fmt of data.formatStreams) {
-        if (!fmt.resolution || fmt.resolution === 'null') continue;
-        const parts = fmt.resolution.split('x');
-        const height = parseInt(parts[parts.length - 1]);
-        const label = this.heightToLabel(height);
-        if (!label || qualities.find(q => q.label === label)) continue;
-        qualities.push({
-          label, value: label,
-          url: fmt.url, formatId: null,
-          ext: 'mp4', needsMerge: false,
-          filesize: fmt.size ? parseInt(fmt.size) : null,
-          _source: 'invidious',
-        });
-      }
-    }
-
-    if (data.adaptiveFormats) {
-      const audio = data.adaptiveFormats
-        .filter(f => f.type?.includes('audio'))
-        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
-      if (audio) {
-        qualities.push({
-          label: 'MP3 (Audio)', value: 'audio',
-          url: audio.url, formatId: null,
-          ext: 'm4a', needsMerge: false,
-          filesize: audio.size ? parseInt(audio.size) : null,
-          _source: 'invidious',
-        });
-      }
-    }
-
-    return {
-      title:     data.title || 'YouTube Video',
-      thumbnail: data.videoThumbnails?.[0]?.url || data.thumbnailUrl || '',
-      duration:  this.formatDuration(data.lengthSeconds || 0),
-      uploader:  data.author || '',
-      platform:  'youtube',
-      qualities,
-    };
+    throw new Error(`YouTube: bütün metodlar uğursuz (${formatErr(lastErr, 200)})`);
   }
 
   processYouTubeData(data) {
@@ -269,24 +199,24 @@ class YtDlpService {
     for (const hostname of this.tiktokHostnames) {
       try {
         console.log(`📡 TikTok info hostname: ${hostname}`);
-        const args = `--extractor-args "tiktok:api_hostname=${hostname}" --socket-timeout 15`;
+        const args = `--extractor-args "tiktok:api_hostname=${hostname}"`;
         const data = await this.extractWithArgs(url, args);
         if (data) return this.processTikTokData(data);
       } catch (err) {
-        console.log(`⚠️ TikTok hostname ${hostname} uğursuz: ${err.message.substring(0, 120)}`);
+        console.log(`⚠️ TikTok hostname ${hostname} uğursuz: ${formatErr(err)}`);
         lastErr = err;
       }
     }
 
     try {
       console.log('📡 TikTok info: default (son cəhd)');
-      const data = await this.extractWithArgs(url, '--socket-timeout 15');
+      const data = await this.extractWithArgs(url, '');
       if (data) return this.processTikTokData(data);
     } catch (err) {
       lastErr = err;
     }
 
-    throw new Error(`TikTok məlumat alınmadı: ${lastErr?.message}`);
+    throw new Error(`TikTok məlumat alınmadı: ${formatErr(lastErr, 200)}`);
   }
 
   processTikTokData(data) {
@@ -316,18 +246,23 @@ class YtDlpService {
   async getInstagramInfo(url) {
     let lastErr = null;
 
+    const igCookieArg = global.getInstagramCookieArg
+      ? global.getInstagramCookieArg()
+      : '';
+
     for (const strategy of this.instagramStrategies) {
       try {
         console.log(`📡 Instagram info: ${strategy.name}`);
-        const data = await this.extractWithArgs(url, strategy.args);
+        const args = `${igCookieArg} ${strategy.args}`.trim();
+        const data = await this.extractWithArgs(url, args);
         if (data) return this.processInstagramData(data);
       } catch (err) {
-        console.log(`⚠️ Instagram ${strategy.name} uğursuz: ${err.message.substring(0, 120)}`);
+        console.log(`⚠️ Instagram ${strategy.name} uğursuz: ${formatErr(err)}`);
         lastErr = err;
       }
     }
 
-    throw new Error(`Instagram məlumat alınmadı: ${lastErr?.message}`);
+    throw new Error(`Instagram məlumat alınmadı: ${formatErr(lastErr, 200)}`);
   }
 
   processInstagramData(data) {
@@ -366,15 +301,15 @@ class YtDlpService {
     for (const args of strategies) {
       try {
         console.log(`📡 Facebook info: "${args.substring(0, 40) || 'default'}"`);
-        const data = await this.extractWithArgs(url, `${args} --socket-timeout 15`);
+        const data = await this.extractWithArgs(url, args);
         if (data) return this.processFacebookData(data);
       } catch (err) {
-        console.log(`⚠️ Facebook info uğursuz: ${err.message.substring(0, 120)}`);
+        console.log(`⚠️ Facebook info uğursuz: ${formatErr(err)}`);
         lastErr = err;
       }
     }
 
-    throw new Error(`Facebook məlumat alınmadı: ${lastErr?.message}`);
+    throw new Error(`Facebook məlumat alınmadı: ${formatErr(lastErr, 200)}`);
   }
 
   processFacebookData(data) {
@@ -403,10 +338,10 @@ class YtDlpService {
 
   async getGenericInfo(url) {
     try {
-      const data = await this.extractWithArgs(url, '--socket-timeout 15');
+      const data = await this.extractWithArgs(url, '');
       return this.processGenericData(data, url);
     } catch (err) {
-      throw new Error(`Məlumat alınmadı: ${err.message}`);
+      throw new Error(`Məlumat alınmadı: ${formatErr(err, 200)}`);
     }
   }
 
@@ -446,28 +381,27 @@ class YtDlpService {
   }
 
   async downloadFormat(originalUrl, formatId, outputPath) {
-    const cmd = `yt-dlp ${PROXY_ARG} -f "${formatId}" --no-playlist --retries 3 --socket-timeout 20 -o "${outputPath}" "${originalUrl}"`;
+    const ytCookieArg = this.isYouTube(originalUrl) ? getYouTubeCookieArg() : '';
+    const cmd = `yt-dlp ${PROXY_ARG} ${ytCookieArg} -f "${formatId}" --no-playlist --retries 3 --socket-timeout 20 -o "${outputPath}" "${originalUrl}"`;
     console.log(`📥 yt-dlp format: ${formatId}`);
     await execPromise(cmd, { timeout: DOWNLOAD_TIMEOUT, maxBuffer: 5 * 1024 * 1024 });
   }
 
   // ─── Audio download ────────────────────────────────────────────────────────
-  //
-  // DƏYİŞİKLİK: stat -c%s → fs.stat() (cross-platform)
-  // TikTok: audio-only stream yoxdur → video yüklə → ffmpeg extract
-  //
 
   async downloadAudio(url, outputPath, platform) {
     console.log(`🎵 downloadAudio: platform=${platform}, url=${url.substring(0, 60)}`);
 
-    // ── TikTok: xüsusi metod ──────────────────────────────────────────────
     if (platform === 'tiktok') {
       return await this.downloadTikTokAudio(url, outputPath);
     }
 
     let extraArgs = '';
     if (platform === 'instagram') {
-      extraArgs = '--extractor-args "instagram:video_quality=high"';
+      const igCookieArg = global.getInstagramCookieArg ? global.getInstagramCookieArg() : '';
+      extraArgs = `${igCookieArg} --extractor-args "instagram:video_quality=high"`.trim();
+    } else if (platform === 'youtube') {
+      extraArgs = getYouTubeCookieArg();
     }
 
     const strategies = [
@@ -507,20 +441,16 @@ class YtDlpService {
         }
         throw new Error('Fayl boş gəldi');
       } catch (err) {
-        console.log(`⚠️ Audio ${strategy.name} uğursuz: ${err.message.substring(0, 100)}`);
+        console.log(`⚠️ Audio ${strategy.name} uğursuz: ${formatErr(err)}`);
         lastErr = err;
         await removeFile(outputPath);
       }
     }
 
-    throw new Error(`Audio download uğursuz (${platform}): ${lastErr?.message}`);
+    throw new Error(`Audio download uğursuz (${platform}): ${formatErr(lastErr, 200)}`);
   }
 
   // ─── TikTok audio: video yüklə → ffmpeg extract ───────────────────────────
-  //
-  // TikTok-da audio-only stream YOXDUR.
-  // Həll: video yüklə, ffmpeg -vn ilə audio extract et.
-  //
 
   async downloadTikTokAudio(url, outputPath) {
     console.log(`🎵 TikTok audio: video→ffmpeg strategiyası`);
@@ -532,7 +462,6 @@ class YtDlpService {
       try {
         console.log(`🎵 TikTok audio → video yüklə (${hostname})`);
 
-        // 1. Video yüklə
         const dlCmd = `yt-dlp ${PROXY_ARG} `
           + `--extractor-args "tiktok:api_hostname=${hostname}" `
           + `-f "best[ext=mp4]/best" `
@@ -545,15 +474,12 @@ class YtDlpService {
         if (videoSize === 0) throw new Error('Video fayl boş gəldi');
         console.log(`✅ TikTok video yükləndi (${hostname}): ${videoSize} bytes`);
 
-        // 2. FFmpeg ilə audio extract
         console.log(`🎵 FFmpeg audio extract...`);
         const ffCmd = `ffmpeg -i "${tmpVideo}" -vn -acodec aac -ab 192k -y "${outputPath}"`;
         await execPromise(ffCmd, { timeout: 60000 });
 
-        // 3. Temp video sil
         await removeFile(tmpVideo);
 
-        // 4. Audio yoxla
         const audioSize = await getFileSize(outputPath);
         if (audioSize === 0) throw new Error('Audio fayl boş gəldi');
 
@@ -561,48 +487,51 @@ class YtDlpService {
         return;
 
       } catch (err) {
-        console.log(`⚠️ TikTok audio ${hostname} uğursuz: ${err.message.substring(0, 120)}`);
+        console.log(`⚠️ TikTok audio ${hostname} uğursuz: ${formatErr(err)}`);
         lastErr = err;
         await removeFile(tmpVideo);
         await removeFile(outputPath);
       }
     }
 
-    throw new Error(`TikTok audio bütün hostname-lər uğursuz: ${lastErr?.message}`);
+    throw new Error(`TikTok audio bütün hostname-lər uğursuz: ${formatErr(lastErr, 200)}`);
   }
 
   // ─── YouTube audio server-side ────────────────────────────────────────────
-  //
-  // APK-da youtube_explode_dart stream URL 403 verir.
-  // Server-dən yt-dlp ilə audio yüklənir.
-  //
 
   async downloadYoutubeAudio(url, outputPath) {
     console.log(`🎵 YouTube audio server-side: ${url.substring(0, 60)}`);
+    const ytCookieArg = getYouTubeCookieArg();
+
+    if (ytCookieArg) {
+      console.log('🍪 YouTube audio cookie istifadə olunur');
+    } else {
+      console.log('⚠️ YouTube audio cookie YOXDUR');
+    }
 
     const strategies = [
       {
         name: 'format_140',
-        cmd:  `yt-dlp ${PROXY_ARG} -f "140/bestaudio[ext=m4a]/bestaudio[ext=aac]" `
+        cmd:  `yt-dlp ${PROXY_ARG} ${ytCookieArg} -f "140/bestaudio[ext=m4a]/bestaudio[ext=aac]" `
           + `--no-playlist --retries 3 --socket-timeout 20 `
           + `-o "${outputPath}" "${url}"`,
       },
       {
         name: 'extract_x',
-        cmd:  `yt-dlp ${PROXY_ARG} -f "bestaudio" -x --audio-format m4a --audio-quality 0 `
+        cmd:  `yt-dlp ${PROXY_ARG} ${ytCookieArg} -f "bestaudio" -x --audio-format m4a --audio-quality 0 `
           + `--no-playlist --retries 3 --socket-timeout 20 `
           + `-o "${outputPath}" "${url}"`,
       },
       {
         name: 'tv_embedded',
-        cmd:  `yt-dlp ${PROXY_ARG} --extractor-args "youtube:player_client=tv_embedded" `
+        cmd:  `yt-dlp ${PROXY_ARG} ${ytCookieArg} --extractor-args "youtube:player_client=tv_embedded" `
           + `-f "140/bestaudio[ext=m4a]" `
           + `--no-playlist --retries 3 --socket-timeout 20 `
           + `-o "${outputPath}" "${url}"`,
       },
       {
         name: 'ios_client',
-        cmd:  `yt-dlp ${PROXY_ARG} --extractor-args "youtube:player_client=ios" `
+        cmd:  `yt-dlp ${PROXY_ARG} ${ytCookieArg} --extractor-args "youtube:player_client=ios" `
           + `--user-agent "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)" `
           + `-f "140/bestaudio[ext=m4a]" `
           + `--no-playlist --retries 3 --socket-timeout 20 `
@@ -623,20 +552,16 @@ class YtDlpService {
         }
         throw new Error('Fayl boş gəldi');
       } catch (err) {
-        console.log(`⚠️ YouTube audio ${strategy.name} uğursuz: ${err.message.substring(0, 120)}`);
+        console.log(`⚠️ YouTube audio ${strategy.name} uğursuz: ${formatErr(err)}`);
         lastErr = err;
         await removeFile(outputPath);
       }
     }
 
-    throw new Error(`YouTube audio bütün strategiyalar uğursuz: ${lastErr?.message}`);
+    throw new Error(`YouTube audio bütün strategiyalar uğursuz: ${formatErr(lastErr, 200)}`);
   }
 
   // ─── TikTok video download — 3 hostname fallback ──────────────────────────
-  //
-  // DƏYİŞİKLİK: stat -c%s → getFileSize() (cross-platform)
-  // rm -f → removeFile() (cross-platform)
-  //
 
   async downloadTikTok(url, outputPath) {
     let lastErr = null;
@@ -660,13 +585,12 @@ class YtDlpService {
         }
         throw new Error('Fayl boş gəldi');
       } catch (err) {
-        console.log(`⚠️ TikTok hostname ${hostname} uğursuz: ${err.message.substring(0, 120)}`);
+        console.log(`⚠️ TikTok hostname ${hostname} uğursuz: ${formatErr(err)}`);
         lastErr = err;
         await removeFile(outputPath);
       }
     }
 
-    // Son cəhd — default
     try {
       console.log('📥 TikTok download: son cəhd (default)');
       const cmd = `yt-dlp ${PROXY_ARG} -f "best" --no-playlist --retries 2 --socket-timeout 20 -o "${outputPath}" "${url}"`;
@@ -682,18 +606,14 @@ class YtDlpService {
       lastErr = err;
     }
 
-    throw new Error(`TikTok yükləmə uğursuz: ${lastErr?.message}`);
+    throw new Error(`TikTok yükləmə uğursuz: ${formatErr(lastErr, 200)}`);
   }
 
   // ─── Instagram download — 3 strategy fallback ─────────────────────────────
-  //
-  // DƏYİŞİKLİK: stat -c%s → getFileSize(), rm -f → removeFile()
-  //
 
   async downloadInstagram(url, outputPath) {
     let lastErr = null;
 
-    // YENİ: Instagram cookie əlavə et
     const igCookieArg = global.getInstagramCookieArg
       ? global.getInstagramCookieArg()
       : '';
@@ -723,13 +643,13 @@ class YtDlpService {
         }
         throw new Error('Fayl boş gəldi');
       } catch (err) {
-        console.log(`⚠️ Instagram ${strategy.name} uğursuz: ${err.message.substring(0, 120)}`);
+        console.log(`⚠️ Instagram ${strategy.name} uğursuz: ${formatErr(err)}`);
         lastErr = err;
         await removeFile(outputPath);
       }
     }
 
-    throw new Error(`Instagram yükləmə uğursuz: ${lastErr?.message}`);
+    throw new Error(`Instagram yükləmə uğursuz: ${formatErr(lastErr, 200)}`);
   }
 
   // ─── Generic/Facebook direct download ─────────────────────────────────────
@@ -738,7 +658,8 @@ class YtDlpService {
     if (platform === 'tiktok')    return await this.downloadTikTok(originalUrl, outputPath);
     if (platform === 'instagram') return await this.downloadInstagram(originalUrl, outputPath);
 
-    const cmd = `yt-dlp ${PROXY_ARG} `
+    const ytCookieArg = this.isYouTube(originalUrl) ? getYouTubeCookieArg() : '';
+    const cmd = `yt-dlp ${PROXY_ARG} ${ytCookieArg} `
       + `-f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" `
       + `--no-playlist --retries 3 --socket-timeout 20 `
       + `--merge-output-format mp4 `
@@ -751,7 +672,7 @@ class YtDlpService {
   // ─── Yardımçılar ───────────────────────────────────────────────────────────
 
   async extractWithArgs(url, args) {
-    const cmd = `yt-dlp ${PROXY_ARG} ${args} --dump-json --no-playlist --socket-timeout 15 "${url}"`;
+    const cmd = `yt-dlp ${PROXY_ARG} ${args} --dump-json --no-playlist --socket-timeout 20 "${url}"`;
     console.log(`📡 yt-dlp extract: ${url.substring(0, 60)}`);
     const { stdout } = await execPromise(cmd, {
       timeout: EXEC_TIMEOUT,
